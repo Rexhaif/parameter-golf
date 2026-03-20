@@ -1,0 +1,11 @@
+slug = "smoke-baseline"
+title = "Harness Smoke Baseline"
+objective = "Run a short 1xH100 spot smoke job through the research harness and export it as a clean non-record submission branch."
+created_at = "2026-03-20T00:08:53.857198Z"
+created_from_branch = "main"
+created_from_commit = "f3897c16bb913640c2b65d2e82addab307245034"
+default_variant = "sp1024"
+default_train_shards = 80
+base_entrypoint = "train_gpt.py"
+
+[env]
