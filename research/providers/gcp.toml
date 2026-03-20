@@ -1,12 +1,15 @@
 [default]
 project = "buffed-by-ai"
-image_family = "ubuntu-accelerator-2204-amd64-with-nvidia-570"
-image_project = "ubuntu-os-accelerator-images"
+image_family = "common-cu128-ubuntu-2204-nvidia-570"
+image_project = "deeplearning-platform-release"
 container_image = "runpod/parameter-golf"
+staging_bucket = "pgolf-staging-201229403891-20260320011013"
+staging_prefix = "pgolf/runs"
 cache_disk_size_gb = 2000
 cache_disk_type = "pd-ssd"
 cache_mount_host = "/mnt/pgolf-cache"
 cache_mount_container = "/data"
+assign_external_ip = true
 startup_timeout_seconds = 1200
 ssh_timeout_seconds = 1200
 ssh_user = "pgolf"

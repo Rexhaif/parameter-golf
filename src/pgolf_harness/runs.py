@@ -145,6 +145,7 @@ def run_paths(repo_paths: RepoPaths, slug: str, run_id: str) -> RunPaths:
         stdout_log=root / "stdout.log",
         train_log=root / "train.log",
         gpu_telemetry=root / "gpu_telemetry.csv",
+        exit_status_json=root / "exit_status.json",
     )
 
 

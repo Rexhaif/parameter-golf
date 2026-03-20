@@ -125,6 +125,7 @@ class RunPaths:
     stdout_log: Path
     train_log: Path
     gpu_telemetry: Path
+    exit_status_json: Path
 
 
 @dataclass
@@ -143,10 +144,13 @@ class GcpConfig:
     image_family: str
     image_project: str
     container_image: str
+    staging_bucket: str
+    staging_prefix: str
     cache_disk_size_gb: int
     cache_disk_type: str
     cache_mount_host: str
     cache_mount_container: str
+    assign_external_ip: bool
     startup_timeout_seconds: int
     ssh_timeout_seconds: int
     ssh_user: str
@@ -172,10 +176,13 @@ class GcpConfig:
             image_family=base["image_family"],
             image_project=base["image_project"],
             container_image=base.get("container_image", RUNPOD_IMAGE),
+            staging_bucket=base.get("staging_bucket", ""),
+            staging_prefix=base.get("staging_prefix", "pgolf/runs"),
             cache_disk_size_gb=int(base["cache_disk_size_gb"]),
             cache_disk_type=base["cache_disk_type"],
             cache_mount_host=base["cache_mount_host"],
             cache_mount_container=base["cache_mount_container"],
+            assign_external_ip=bool(base.get("assign_external_ip", True)),
             startup_timeout_seconds=int(base["startup_timeout_seconds"]),
             ssh_timeout_seconds=int(base["ssh_timeout_seconds"]),
             ssh_user=base.get("ssh_user", "pgolf"),

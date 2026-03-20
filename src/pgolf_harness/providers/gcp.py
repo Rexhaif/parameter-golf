@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import shutil
@@ -8,14 +9,18 @@ import tarfile
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 from rich.console import Console
 
-from ..core import HarnessError, MAIN_BRANCH, RUNPOD_IMAGE, RepoPaths, iso_now, read_file_from_branch, run_command, write_json
-from ..models import GcpConfig, GcpPreset, RunRecord
+from ..core import HarnessError, MAIN_BRANCH, RepoPaths, iso_now, read_file_from_branch, run_command, write_json
+from ..models import GcpConfig, GcpPreset, RunPaths, RunRecord
 from ..runs import append_event, finalize_metrics, save_run_record
 from ..ui import RunMonitor
 from .base import Provider, RunRequest
+
+
+SERIAL_POLL_SECONDS = 5
 
 
 class CapacityError(HarnessError):
@@ -31,6 +36,7 @@ class GcpProvider(Provider):
         self.config = config
 
     def launch(self, request: RunRequest, *, console: Console, monitor: RunMonitor | None) -> dict[str, object]:
+        self._validate_config()
         preset_name = request.record.preset.split(":", 1)[1] if ":" in request.record.preset else request.record.preset
         try:
             preset = self.config.presets[preset_name]
@@ -72,6 +78,7 @@ class GcpProvider(Provider):
         console: Console,
         monitor: RunMonitor | None,
     ) -> dict[str, object]:
+        del console
         record = request.record
         run_paths = request.run_paths
         record.status = "launching"
@@ -89,49 +96,54 @@ class GcpProvider(Provider):
         append_event(run_paths.events_jsonl, "provider.launching", "Launching GCP run.", provider=provider_data)
 
         created_instance = False
+        artifacts_collected = False
         bundle_tar: Path | None = None
-        remote_root = f"/tmp/pgolf-{record.run_id}"
+        completion: dict[str, str] | None = None
+        remote_root = self._remote_root(record.run_id)
         try:
+            bundle_uri = str(provider_data["bundle_uri"])
+            bundle_tar = self._build_bundle(record=record, run_paths=run_paths, preset=preset, bundle_uri=bundle_uri)
+
+            if monitor is not None:
+                monitor.set_status("Uploading bundle", Path(bundle_uri).name)
+            upload_data = self._upload_bundle(bundle_tar=bundle_tar, bundle_uri=bundle_uri)
+            provider_data.update(upload_data)
+            write_json(run_paths.provider_json, provider_data)
+            append_event(
+                run_paths.events_jsonl,
+                "provider.bundle_uploaded",
+                "Uploaded run bundle to Cloud Storage.",
+                bundle_uri=bundle_uri,
+                generation=upload_data.get("bundle_generation"),
+            )
+
             if monitor is not None:
                 monitor.set_status("Ensuring cache disk", f"{zone} / {disk_name}")
             self._ensure_cache_disk(zone=zone, disk_name=disk_name)
 
             if monitor is not None:
                 monitor.set_status("Creating VM", f"{zone} / {instance_name}")
-            self._create_instance(zone=zone, instance_name=instance_name, disk_name=disk_name, preset=preset)
+            self._create_instance(
+                zone=zone,
+                instance_name=instance_name,
+                disk_name=disk_name,
+                preset=preset,
+                record=record,
+                bundle_uri=bundle_uri,
+            )
             created_instance = True
 
             if monitor is not None:
-                monitor.set_status("Waiting for VM", f"{zone} / startup ready")
-            self._wait_for_ready(zone=zone, instance_name=instance_name, timeout_seconds=self.config.startup_timeout_seconds)
-
-            bundle_tar = self._build_bundle(record=record, run_paths=run_paths, preset=preset)
-            if monitor is not None:
-                monitor.set_status("Uploading bundle", bundle_tar.name)
-            self._upload_bundle(zone=zone, instance_name=instance_name, bundle_tar=bundle_tar, remote_root=remote_root)
-
-            if monitor is not None:
-                monitor.set_status("Preparing runtime", RUNPOD_IMAGE)
-            self._ssh_run(zone=zone, instance_name=instance_name, command=f"bash {shlex.quote(remote_root)}/remote_setup.sh")
-
-            if monitor is not None:
-                monitor.set_status("Collecting host metadata", zone)
-            provider_data["container_repo_digest"] = self._container_repo_digest(zone=zone, instance_name=instance_name)
-            provider_data["host_gpus"] = self._host_gpu_info(zone=zone, instance_name=instance_name)
-            write_json(run_paths.provider_json, provider_data)
-
-            if monitor is not None:
-                monitor.set_status("Training", record.launch_command)
-            record.status = "running"
-            save_run_record(run_paths, record)
-            append_event(run_paths.events_jsonl, "provider.running", "Starting remote training.", zone=zone)
-            self._stream_training(
+                monitor.set_status("Monitoring serial output", f"{zone} / {instance_name}")
+            completion = self._wait_for_completion(
                 zone=zone,
                 instance_name=instance_name,
-                command=f"bash {shlex.quote(remote_root)}/remote_run.sh",
-                stdout_path=run_paths.stdout_log,
+                run_paths=run_paths,
+                timeout_seconds=self._monitor_timeout_seconds(preset),
                 monitor=monitor,
             )
+            provider_data["completion"] = completion
+            write_json(run_paths.provider_json, provider_data)
 
             if monitor is not None:
                 monitor.set_status("Collecting artifacts", "train.log and telemetry")
@@ -142,6 +154,28 @@ class GcpProvider(Provider):
                 run_paths=run_paths,
                 remote_root=remote_root,
             )
+            artifacts_collected = True
+
+            exit_status = self._read_exit_status(run_paths.exit_status_json)
+            provider_data["exit_status"] = exit_status
+            provider_data["container_repo_digest"] = self._best_effort_container_repo_digest(
+                zone=zone,
+                instance_name=instance_name,
+                run_paths=run_paths,
+            )
+            provider_data["host_gpus"] = self._best_effort_host_gpu_info(
+                zone=zone,
+                instance_name=instance_name,
+                run_paths=run_paths,
+            )
+
+            if exit_status.get("status") != "succeeded":
+                raise HarnessError(self._failure_message(exit_status))
+            if completion.get("status") != "succeeded":
+                raise HarnessError(self._failure_message(completion))
+            if not run_paths.train_log.exists():
+                raise HarnessError("Remote training completed without a train.log artifact.")
+
             train_log_text = run_paths.train_log.read_text(encoding="utf-8")
             metrics = finalize_metrics(run_paths, train_log_text)
             provider_data["metrics_snapshot"] = {
@@ -150,6 +184,7 @@ class GcpProvider(Provider):
                 "submission_size_bytes": metrics.get("submission_size_bytes"),
             }
             write_json(run_paths.provider_json, provider_data)
+
             record.status = "succeeded"
             record.finished_at = iso_now()
             record.error = None
@@ -162,8 +197,10 @@ class GcpProvider(Provider):
             record.error = str(exc)
             save_run_record(run_paths, record)
             append_event(run_paths.events_jsonl, "provider.failed", str(exc), zone=zone)
+            if completion is not None:
+                provider_data["completion"] = completion
             try:
-                if created_instance:
+                if created_instance and not artifacts_collected:
                     self._collect_artifacts(
                         zone=zone,
                         instance_name=instance_name,
@@ -172,8 +209,11 @@ class GcpProvider(Provider):
                         remote_root=remote_root,
                         best_effort=True,
                     )
-                    if run_paths.train_log.exists():
-                        finalize_metrics(run_paths, run_paths.train_log.read_text(encoding="utf-8"))
+                if run_paths.exit_status_json.exists():
+                    provider_data["exit_status"] = self._read_exit_status(run_paths.exit_status_json)
+                if run_paths.train_log.exists():
+                    finalize_metrics(run_paths, run_paths.train_log.read_text(encoding="utf-8"))
+                write_json(run_paths.provider_json, provider_data)
             except Exception:
                 pass
             if self._is_capacity_error(exc):
@@ -190,6 +230,22 @@ class GcpProvider(Provider):
                 except Exception as exc:
                     append_event(run_paths.events_jsonl, "provider.delete_failed", str(exc), zone=zone)
 
+    def _validate_config(self) -> None:
+        bucket = self._normalized_staging_bucket()
+        if not bucket or bucket.upper().startswith("CHANGEME"):
+            raise HarnessError("GCP staging_bucket is not configured. Set research/providers/gcp.toml [default].staging_bucket.")
+
+    def _normalized_staging_bucket(self) -> str:
+        bucket = self.config.staging_bucket.strip()
+        if bucket.startswith("gs://"):
+            bucket = bucket[5:]
+        bucket = bucket.strip("/")
+        if "/" in bucket:
+            raise HarnessError(
+                "GCP staging_bucket must be a bucket name only. Put any object path component into staging_prefix."
+            )
+        return bucket
+
     def _plan_provider_data(self, record: RunRecord, preset: GcpPreset, *, zone: str) -> dict[str, object]:
         return {
             "provider": "gcp",
@@ -204,6 +260,16 @@ class GcpProvider(Provider):
             "cache_mount_container": self.config.cache_mount_container,
             "variant": record.variant,
             "train_shards": record.train_shards,
+            "launch_style": "startup-script",
+            "boot_image_family": self.config.image_family,
+            "boot_image_project": self.config.image_project,
+            "bundle_uri": self._bundle_uri(record),
+            "bundle_generation": None,
+            "progress_source": "serial-port",
+            "completion_marker": self._completion_marker(record.run_id),
+            "assign_external_ip": self.config.assign_external_ip,
+            "staging_bucket": self._normalized_staging_bucket(),
+            "staging_prefix": self.config.staging_prefix,
         }
 
     def _instance_name(self, record: RunRecord) -> str:
@@ -216,41 +282,148 @@ class GcpProvider(Provider):
         cleaned = "".join(ch if ch.isalnum() or ch == "-" else "-" for ch in base.lower())
         return cleaned[:63].strip("-")
 
-    def _startup_script(self) -> str:
-        return "\n".join(
-            [
-                "#!/bin/bash",
-                "set -euxo pipefail",
-                "exec > >(tee -a /var/log/pgolf-startup.log) 2>&1",
-                "export DEBIAN_FRONTEND=noninteractive",
-                "apt-get update",
-                "apt-get install -y ca-certificates curl gnupg docker.io",
-                "if ! command -v nvidia-ctk >/dev/null 2>&1; then",
-                "  install -m 0755 -d /usr/share/keyrings /etc/apt/sources.list.d",
-                "  curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg",
-                "  curl -fsSL https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' > /etc/apt/sources.list.d/nvidia-container-toolkit.list",
-                "  apt-get update",
-                "  apt-get install -y nvidia-container-toolkit",
-                "  nvidia-ctk runtime configure --runtime=docker",
-                "fi",
-                "systemctl enable --now docker",
-                "DEVICE=/dev/disk/by-id/google-pgolf-cache",
-                "for i in $(seq 1 60); do",
-                "  if [ -e \"$DEVICE\" ]; then break; fi",
-                "  sleep 2",
-                "done",
-                "mkdir -p /mnt/pgolf-cache",
-                "if ! blkid \"$DEVICE\" >/dev/null 2>&1; then",
-                "  mkfs.ext4 -F \"$DEVICE\"",
-                "fi",
-                "if ! mountpoint -q /mnt/pgolf-cache; then",
-                "  mount -o discard,defaults \"$DEVICE\" /mnt/pgolf-cache",
-                "fi",
-                "chmod 0777 /mnt/pgolf-cache",
-                "echo PGOLF_STARTUP_READY",
-                "",
-            ]
-        )
+    def _bundle_uri(self, record: RunRecord) -> str:
+        parts = [self.config.staging_prefix.strip("/"), record.hypothesis_slug, record.run_id, "bundle.tar.gz"]
+        object_path = "/".join(part for part in parts if part)
+        return f"gs://{self._normalized_staging_bucket()}/{object_path}"
+
+    def _completion_marker(self, run_id: str) -> str:
+        return f"PGOLF_EVENT phase=complete run_id={run_id}"
+
+    def _bundle_download_url(self, bundle_uri: str) -> str:
+        bucket, object_path = _split_gcs_uri(bundle_uri)
+        return f"https://storage.googleapis.com/download/storage/v1/b/{quote(bucket, safe='')}/o/{quote(object_path, safe='')}?alt=media"
+
+    def _startup_script(self, *, record: RunRecord, preset: GcpPreset, bundle_uri: str) -> str:
+        run_root = self._remote_root(record.run_id)
+        bundle_download_url = self._bundle_download_url(bundle_uri)
+        lines = [
+            "#!/usr/bin/env bash",
+            "set -euo pipefail",
+            f"RUN_ID={shlex.quote(record.run_id)}",
+            f"RUN_ROOT={shlex.quote(run_root)}",
+            "STARTUP_LOG=/var/log/pgolf-startup.log",
+            f"BUNDLE_URI={shlex.quote(bundle_uri)}",
+            f"BUNDLE_DOWNLOAD_URL={shlex.quote(bundle_download_url)}",
+            'BUNDLE_TAR="$RUN_ROOT/bundle.tar.gz"',
+            f"CACHE_HOST={shlex.quote(self.config.cache_mount_host)}",
+            f"CONTAINER_IMAGE={shlex.quote(self.config.container_image)}",
+            "DEVICE=/dev/disk/by-id/google-pgolf-cache",
+            'mkdir -p "$RUN_ROOT"',
+            'chmod 0777 "$RUN_ROOT"',
+            'if [ -e /dev/ttyS0 ]; then',
+            '  exec > >(tee -a "$STARTUP_LOG" /dev/ttyS0) 2>&1',
+            "else",
+            '  exec > >(tee -a "$STARTUP_LOG") 2>&1',
+            "fi",
+            "emit_event() {",
+            '  local phase="$1"',
+            "  shift",
+            '  echo "PGOLF_EVENT phase=${phase} run_id=${RUN_ID} $*"',
+            "}",
+            "retry_cmd() {",
+            '  local attempts="$1"',
+            '  local sleep_seconds="$2"',
+            "  shift 2",
+            "  local try=1",
+            '  until "$@"; do',
+            '    if [ "$try" -ge "$attempts" ]; then',
+            "      return 1",
+            "    fi",
+            '    try=$((try + 1))',
+            '    sleep "$sleep_seconds"',
+            "  done",
+            "}",
+            "write_exit_status() {",
+            '  local status="$1"',
+            '  local exit_code="$2"',
+            "  local finished_at",
+            '  finished_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"',
+            '  cat > "$RUN_ROOT/exit_status.json" <<EOF',
+            "{",
+            '  "run_id": "${RUN_ID}",',
+            '  "status": "${status}",',
+            '  "exit_code": ${exit_code},',
+            '  "finished_at": "${finished_at}"',
+            "}",
+            "EOF",
+            '  chmod a+r "$RUN_ROOT/exit_status.json" || true',
+            "}",
+            "on_exit() {",
+            '  local exit_code="$?"',
+            "  set +e",
+            '  local status="failed"',
+            '  if [ "$exit_code" -eq 0 ]; then',
+            '    status="succeeded"',
+            "  fi",
+            '  write_exit_status "$status" "$exit_code"',
+            '  chmod -R a+rX "$RUN_ROOT" || true',
+            '  emit_event complete "status=${status}" "exit_code=${exit_code}"',
+            '  exit "$exit_code"',
+            "}",
+            "trap on_exit EXIT",
+            'emit_event boot "status=starting"',
+            'if ! command -v curl >/dev/null 2>&1; then',
+            '  emit_event boot "status=installing-curl"',
+            '  export DEBIAN_FRONTEND=noninteractive',
+            "  apt-get update",
+            "  apt-get install -y ca-certificates curl",
+            "fi",
+            'if ! command -v docker >/dev/null 2>&1; then',
+            '  emit_event boot "status=installing-docker"',
+            '  export DEBIAN_FRONTEND=noninteractive',
+            "  apt-get update",
+            "  apt-get install -y docker.io",
+            "fi",
+            'systemctl enable --now docker',
+            "for _ in $(seq 1 60); do",
+            '  if docker info >/dev/null 2>&1; then',
+            "    break",
+            "  fi",
+            "  sleep 2",
+            "done",
+            "docker info >/dev/null 2>&1",
+            "for _ in $(seq 1 60); do",
+            '  if nvidia-smi >/dev/null 2>&1; then',
+            "    break",
+            "  fi",
+            "  sleep 2",
+            "done",
+            "nvidia-smi >/dev/null 2>&1",
+            'emit_event cache "status=waiting" "device=${DEVICE}"',
+            "for _ in $(seq 1 60); do",
+            '  if [ -e "$DEVICE" ]; then',
+            "    break",
+            "  fi",
+            "  sleep 2",
+            "done",
+            '[ -e "$DEVICE" ]',
+            'mkdir -p "$CACHE_HOST"',
+            'if ! blkid "$DEVICE" >/dev/null 2>&1; then',
+            '  mkfs.ext4 -F "$DEVICE"',
+            "fi",
+            'if ! mountpoint -q "$CACHE_HOST"; then',
+            '  mount -o discard,defaults "$DEVICE" "$CACHE_HOST"',
+            "fi",
+            'chmod 0777 "$CACHE_HOST"',
+            'emit_event cache "status=mounted" "path=${CACHE_HOST}"',
+            'emit_event bundle "status=downloading" "uri=${BUNDLE_URI}"',
+            "ACCESS_TOKEN=\"$(curl -fsS -H 'Metadata-Flavor: Google' "
+            "'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token' "
+            "| sed -n 's/.*\"access_token\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p')\"",
+            '[ -n "$ACCESS_TOKEN" ]',
+            'curl -fL --retry 5 --retry-all-errors --retry-delay 2 '
+            '-H "Authorization: Bearer $ACCESS_TOKEN" "$BUNDLE_DOWNLOAD_URL" -o "$BUNDLE_TAR"',
+            'tar -xzf "$BUNDLE_TAR" -C "$RUN_ROOT"',
+            'chmod 0755 "$RUN_ROOT/bootstrap.sh" "$RUN_ROOT/train.sh"',
+            'emit_event bundle "status=ready" "root=${RUN_ROOT}"',
+            'emit_event container "status=pulling" "image=${CONTAINER_IMAGE}"',
+            'retry_cmd 5 5 docker pull "$CONTAINER_IMAGE"',
+            'emit_event container "status=ready" "image=${CONTAINER_IMAGE}"',
+            'bash "$RUN_ROOT/bootstrap.sh"',
+            'bash "$RUN_ROOT/train.sh"',
+        ]
+        return "\n".join(lines) + "\n"
 
     def _ensure_cache_disk(self, *, zone: str, disk_name: str) -> None:
         describe = run_command(
@@ -287,45 +460,53 @@ class GcpProvider(Provider):
             ]
         )
 
-    def _create_instance(self, *, zone: str, instance_name: str, disk_name: str, preset: GcpPreset) -> None:
+    def _create_instance(
+        self,
+        *,
+        zone: str,
+        instance_name: str,
+        disk_name: str,
+        preset: GcpPreset,
+        record: RunRecord,
+        bundle_uri: str,
+    ) -> None:
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as handle:
-            handle.write(self._startup_script())
+            handle.write(self._startup_script(record=record, preset=preset, bundle_uri=bundle_uri))
             startup_path = Path(handle.name)
         try:
-            completed = run_command(
-                [
-                    "gcloud",
-                    "compute",
-                    "instances",
-                    "create",
-                    instance_name,
-                    "--project",
-                    self.config.project,
-                    "--zone",
-                    zone,
-                    "--machine-type",
-                    preset.machine_type,
-                    "--provisioning-model",
-                    preset.provisioning_model,
-                    "--maintenance-policy",
-                    "TERMINATE",
-                    "--instance-termination-action",
-                    "DELETE",
-                    "--no-restart-on-failure",
-                    "--max-run-duration",
-                    preset.max_run_duration,
-                    "--image-family",
-                    self.config.image_family,
-                    "--image-project",
-                    self.config.image_project,
-                    "--no-address",
-                    "--disk",
-                    f"name={disk_name},device-name=pgolf-cache,mode=rw,boot=no,auto-delete=no",
-                    "--metadata-from-file",
-                    f"startup-script={startup_path}",
-                ],
-                check=False,
-            )
+            cmd = [
+                "gcloud",
+                "compute",
+                "instances",
+                "create",
+                instance_name,
+                "--project",
+                self.config.project,
+                "--zone",
+                zone,
+                "--machine-type",
+                preset.machine_type,
+                "--provisioning-model",
+                preset.provisioning_model,
+                "--maintenance-policy",
+                "TERMINATE",
+                "--instance-termination-action",
+                "DELETE",
+                "--no-restart-on-failure",
+                "--max-run-duration",
+                preset.max_run_duration,
+                "--image-family",
+                self.config.image_family,
+                "--image-project",
+                self.config.image_project,
+                "--disk",
+                f"name={disk_name},device-name=pgolf-cache,mode=rw,boot=no,auto-delete=no",
+                "--metadata-from-file",
+                f"startup-script={startup_path}",
+            ]
+            if not self.config.assign_external_ip:
+                cmd.append("--no-address")
+            completed = run_command(cmd, check=False)
         finally:
             startup_path.unlink(missing_ok=True)
         if completed.returncode != 0:
@@ -334,22 +515,7 @@ class GcpProvider(Provider):
                 raise CapacityError(message)
             raise HarnessError(message)
 
-    def _wait_for_ready(self, *, zone: str, instance_name: str, timeout_seconds: int) -> None:
-        deadline = time.time() + timeout_seconds
-        command = "sudo test -f /var/log/pgolf-startup.log && grep -q PGOLF_STARTUP_READY /var/log/pgolf-startup.log"
-        while time.time() < deadline:
-            completed = self._ssh(
-                zone=zone,
-                instance_name=instance_name,
-                command=command,
-                check=False,
-            )
-            if completed.returncode == 0:
-                return
-            time.sleep(10)
-        raise HarnessError(f"Timed out waiting for VM {instance_name} in {zone} to become ready.")
-
-    def _build_bundle(self, *, record: RunRecord, run_paths: RunPaths, preset: GcpPreset) -> Path:
+    def _build_bundle(self, *, record: RunRecord, run_paths: RunPaths, preset: GcpPreset, bundle_uri: str) -> Path:
         bundle_root = Path(tempfile.mkdtemp(dir=self.repo_paths.bundle_dir, prefix=f"{record.run_id}-"))
         workspace = bundle_root / "workspace"
         support_data = bundle_root / "support" / "data"
@@ -367,82 +533,128 @@ class GcpProvider(Provider):
 
         dataset_dir = _dataset_dir_for_variant(record.variant)
         tokenizer_path = _tokenizer_path_for_variant(record.variant, cache_mount=self.config.cache_mount_container)
-        run_env_lines = [
-            "export PYTHONUNBUFFERED=1",
-            f"export RUN_ID={shlex.quote(record.run_id)}",
-            f"export DATA_PATH={shlex.quote(f'{self.config.cache_mount_container}/bootstrap/data/datasets/{dataset_dir}')}",
-            f"export TOKENIZER_PATH={shlex.quote(tokenizer_path)}",
-        ]
-        for key in sorted(record.env):
-            run_env_lines.append(f"export {key}={shlex.quote(record.env[key])}")
-        launch_command = f"torchrun --standalone --nproc_per_node={preset.nproc_per_node} train_gpt.py"
+        runtime_env = {
+            "PYTHONUNBUFFERED": "1",
+            "RUN_ID": record.run_id,
+            "DATA_PATH": f"{self.config.cache_mount_container}/bootstrap/data/datasets/{dataset_dir}",
+            "TOKENIZER_PATH": tokenizer_path,
+            **record.env,
+        }
+        launch_command = record.launch_command.format(nproc_per_node=preset.nproc_per_node)
+        manifest = {
+            "run_id": record.run_id,
+            "hypothesis_slug": record.hypothesis_slug,
+            "preset": record.preset,
+            "variant": record.variant,
+            "train_shards": record.train_shards,
+            "bundle_uri": bundle_uri,
+            "container_image": self.config.container_image,
+            "cache_mount_host": self.config.cache_mount_host,
+            "cache_mount_container": self.config.cache_mount_container,
+            "dataset_dir": dataset_dir,
+            "tokenizer_path": tokenizer_path,
+            "nproc_per_node": preset.nproc_per_node,
+            "shm_size": preset.shm_size,
+            "launch_command": launch_command,
+            "completion_marker": self._completion_marker(record.run_id),
+            "code_sha256": record.code_sha256,
+            "git_commit": record.git_commit,
+            "main_commit": record.main_commit,
+            "env": runtime_env,
+        }
+        write_json(bundle_root / "run_manifest.json", manifest)
 
-        (bundle_root / "remote_setup.sh").write_text(
-            "\n".join(
-                [
-                    "#!/usr/bin/env bash",
-                    "set -euo pipefail",
-                    'RUN_ROOT="$(cd "$(dirname "$0")" && pwd)"',
-                    f"CACHE_HOST={shlex.quote(self.config.cache_mount_host)}",
-                    f"CONTAINER_IMAGE={shlex.quote(self.config.container_image)}",
-                    f"VARIANT={shlex.quote(record.variant)}",
-                    f"TRAIN_SHARDS={record.train_shards}",
-                    'sudo mkdir -p "$CACHE_HOST"',
-                    'sudo chmod 0777 "$CACHE_HOST"',
-                    'mkdir -p "$CACHE_HOST/bootstrap"',
-                    'cp -rn "$RUN_ROOT/support/data" "$CACHE_HOST/bootstrap/" || true',
-                    'sudo docker pull "$CONTAINER_IMAGE"',
-                    'sudo docker run --rm '
-                    '-v "$CACHE_HOST:/data" '
-                    '-v "$RUN_ROOT/support:/workspace/support:ro" '
-                    '-w /workspace/support '
-                    '"$CONTAINER_IMAGE" '
-                    'bash -lc '
-                    + shlex.quote(
-                        "mkdir -p /data/bootstrap && "
-                        "cp -rn /workspace/support/data /data/bootstrap/ || true && "
-                        f"cd /data/bootstrap && python data/cached_challenge_fineweb.py --variant {record.variant} --train-shards {record.train_shards}"
-                    ),
-                    "",
-                ]
-            ),
-            encoding="utf-8",
+        marker_path = f"{self.config.cache_mount_host}/bootstrap/data/datasets/{dataset_dir}/.pgolf_train_shards_{record.train_shards}"
+        bootstrap_script = "\n".join(
+            [
+                "#!/usr/bin/env bash",
+                "set -euo pipefail",
+                'RUN_ROOT="$(cd "$(dirname "$0")" && pwd)"',
+                f"RUN_ID={shlex.quote(record.run_id)}",
+                f"CACHE_HOST={shlex.quote(self.config.cache_mount_host)}",
+                f"CONTAINER_IMAGE={shlex.quote(self.config.container_image)}",
+                f"VARIANT={shlex.quote(record.variant)}",
+                f"TRAIN_SHARDS={record.train_shards}",
+                f"MARKER_PATH={shlex.quote(marker_path)}",
+                "emit_event() {",
+                '  local phase="$1"',
+                "  shift",
+                '  echo "PGOLF_EVENT phase=${phase} run_id=${RUN_ID} $*"',
+                "}",
+                'emit_event dataset "status=preparing" "variant=${VARIANT}" "train_shards=${TRAIN_SHARDS}"',
+                'mkdir -p "$CACHE_HOST/bootstrap"',
+                'cp -rn "$RUN_ROOT/support/data" "$CACHE_HOST/bootstrap/" || true',
+                'if [ -f "$MARKER_PATH" ]; then',
+                '  emit_event dataset "status=cache-hit" "variant=${VARIANT}" "train_shards=${TRAIN_SHARDS}"',
+                "  exit 0",
+                "fi",
+                'emit_event dataset "status=bootstrap" "variant=${VARIANT}" "train_shards=${TRAIN_SHARDS}"',
+                'docker run --rm '
+                '-v "$CACHE_HOST:/data" '
+                '-v "$RUN_ROOT/support:/workspace/support:ro" '
+                '-w /workspace/support '
+                '"$CONTAINER_IMAGE" '
+                'bash -lc '
+                + shlex.quote(
+                    "mkdir -p /data/bootstrap && "
+                    "cp -rn /workspace/support/data /data/bootstrap/ || true && "
+                    f"cd /data/bootstrap && python data/cached_challenge_fineweb.py --variant {record.variant} --train-shards {record.train_shards}"
+                ),
+                'mkdir -p "$(dirname "$MARKER_PATH")"',
+                'touch "$MARKER_PATH"',
+                'emit_event dataset "status=ready" "variant=${VARIANT}" "train_shards=${TRAIN_SHARDS}"',
+            ]
         )
-        (bundle_root / "remote_run.sh").write_text(
-            "\n".join(
-                [
-                    "#!/usr/bin/env bash",
-                    "set -euo pipefail",
-                    'RUN_ROOT="$(cd "$(dirname "$0")" && pwd)"',
-                    f"CACHE_HOST={shlex.quote(self.config.cache_mount_host)}",
-                    f"CONTAINER_IMAGE={shlex.quote(self.config.container_image)}",
-                    'mkdir -p "$RUN_ROOT/workspace/logs"',
-                    f"TELEMETRY_PATH={shlex.quote(str((Path('gpu_telemetry.csv')).as_posix()))}",
-                    "(",
-                    f"  while true; do nvidia-smi --query-gpu=timestamp,index,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits >> \"$RUN_ROOT/{Path('gpu_telemetry.csv').as_posix()}\"; sleep 5; done",
-                    ") &",
-                    "TELEM_PID=$!",
-                    'cleanup() { kill "$TELEM_PID" >/dev/null 2>&1 || true; }',
-                    "trap cleanup EXIT",
-                    *run_env_lines,
-                    "cd \"$RUN_ROOT/workspace\"",
-                    "sudo docker run --rm --gpus all --ipc=host "
-                    f"--shm-size={preset.shm_size} "
-                    "--ulimit memlock=-1 --ulimit stack=67108864 "
-                    '-u "$(id -u):$(id -g)" '
-                    '-v "$CACHE_HOST:/data" '
-                    '-v "$RUN_ROOT/workspace:/workspace/run" '
-                    '-w /workspace/run '
-                    + " ".join(f'-e {shlex.quote(key)}="${{{key}}}"' for key in ["PYTHONUNBUFFERED", "RUN_ID", "DATA_PATH", "TOKENIZER_PATH", *sorted(record.env)])
-                    + ' "$CONTAINER_IMAGE" bash -lc '
-                    + shlex.quote(f"mkdir -p logs && {launch_command}"),
-                    "",
-                ]
-            ),
-            encoding="utf-8",
+        (bundle_root / "bootstrap.sh").write_text(bootstrap_script + "\n", encoding="utf-8")
+
+        env_keys = ["PYTHONUNBUFFERED", "RUN_ID", "DATA_PATH", "TOKENIZER_PATH", *sorted(record.env)]
+        export_lines = [f"export {key}={shlex.quote(runtime_env[key])}" for key in env_keys]
+        docker_env_flags = " ".join(f"-e {shlex.quote(key)}" for key in env_keys)
+        train_script = "\n".join(
+            [
+                "#!/usr/bin/env bash",
+                "set -euo pipefail",
+                'RUN_ROOT="$(cd "$(dirname "$0")" && pwd)"',
+                f"RUN_ID={shlex.quote(record.run_id)}",
+                f"CACHE_HOST={shlex.quote(self.config.cache_mount_host)}",
+                f"CONTAINER_IMAGE={shlex.quote(self.config.container_image)}",
+                f"TRAIN_LOG={shlex.quote(f'{self._remote_root(record.run_id)}/workspace/logs/{record.run_id}.txt')}",
+                f"GPU_TELEMETRY={shlex.quote(f'{self._remote_root(record.run_id)}/gpu_telemetry.csv')}",
+                "emit_event() {",
+                '  local phase="$1"',
+                "  shift",
+                '  echo "PGOLF_EVENT phase=${phase} run_id=${RUN_ID} $*"',
+                "}",
+                'mkdir -p "$RUN_ROOT/workspace/logs"',
+                'touch "$GPU_TELEMETRY"',
+                "(",
+                '  while true; do',
+                '    nvidia-smi --query-gpu=timestamp,index,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits >> "$GPU_TELEMETRY" 2>/dev/null || true',
+                "    sleep 5",
+                "  done",
+                ") &",
+                "TELEM_PID=$!",
+                'cleanup() { kill "$TELEM_PID" >/dev/null 2>&1 || true; }',
+                "trap cleanup EXIT",
+                *export_lines,
+                'emit_event training "status=started" "nproc_per_node=' + str(preset.nproc_per_node) + '"',
+                'cd "$RUN_ROOT/workspace"',
+                "docker run --rm --gpus all --ipc=host "
+                f"--shm-size={preset.shm_size} "
+                "--ulimit memlock=-1 --ulimit stack=67108864 "
+                '-v "$CACHE_HOST:/data" '
+                '-v "$RUN_ROOT/workspace:/workspace/run" '
+                '-w /workspace/run '
+                f"{docker_env_flags} "
+                '"$CONTAINER_IMAGE" bash -lc '
+                + shlex.quote(f"mkdir -p logs && {launch_command}")
+                + ' 2>&1 | tee "$TRAIN_LOG"',
+                'emit_event training "status=finished" "log_name=' + record.run_id + '.txt"',
+            ]
         )
-        os.chmod(bundle_root / "remote_setup.sh", 0o755)
-        os.chmod(bundle_root / "remote_run.sh", 0o755)
+        (bundle_root / "train.sh").write_text(train_script + "\n", encoding="utf-8")
+        os.chmod(bundle_root / "bootstrap.sh", 0o755)
+        os.chmod(bundle_root / "train.sh", 0o755)
 
         tar_path = self.repo_paths.bundle_dir / f"{record.run_id}.tar.gz"
         with tarfile.open(tar_path, "w:gz") as archive:
@@ -450,77 +662,145 @@ class GcpProvider(Provider):
         shutil.rmtree(bundle_root)
         return tar_path
 
-    def _upload_bundle(self, *, zone: str, instance_name: str, bundle_tar: Path, remote_root: str) -> None:
-        remote_tar = f"{remote_root}.tar.gz"
-        self._scp(
-            zone=zone,
-            instance_name=instance_name,
-            source=bundle_tar,
-            destination=remote_tar,
+    def _upload_bundle(self, *, bundle_tar: Path, bundle_uri: str) -> dict[str, object]:
+        run_command(["gcloud", "storage", "cp", str(bundle_tar), bundle_uri])
+        metadata = json.loads(
+            run_command(["gcloud", "storage", "objects", "describe", bundle_uri, "--format=json"]).stdout
         )
-        self._ssh_run(
-            zone=zone,
-            instance_name=instance_name,
-            command=f"rm -rf {shlex.quote(remote_root)} && mkdir -p {shlex.quote(remote_root)} && tar -xzf {shlex.quote(remote_tar)} -C {shlex.quote(remote_root)}",
-        )
+        return {
+            "bundle_uri": bundle_uri,
+            "bundle_generation": metadata.get("generation"),
+            "bundle_size_bytes": int(metadata.get("size", 0)),
+        }
 
-    def _container_repo_digest(self, *, zone: str, instance_name: str) -> str:
-        completed = self._ssh(
-            zone=zone,
-            instance_name=instance_name,
-            command=f"sudo docker image inspect {shlex.quote(self.config.container_image)} --format '{{{{index .RepoDigests 0}}}}'",
-        )
-        return completed.stdout.strip()
-
-    def _host_gpu_info(self, *, zone: str, instance_name: str) -> list[str]:
-        completed = self._ssh(
-            zone=zone,
-            instance_name=instance_name,
-            command="nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader",
-        )
-        return [line.strip() for line in completed.stdout.splitlines() if line.strip()]
-
-    def _stream_training(
+    def _wait_for_completion(
         self,
         *,
         zone: str,
         instance_name: str,
-        command: str,
-        stdout_path: Path,
+        run_paths: RunPaths,
+        timeout_seconds: int,
         monitor: RunMonitor | None,
-    ) -> None:
+    ) -> dict[str, str]:
+        deadline = time.time() + timeout_seconds
+        offset = 0
+        stdout_path = run_paths.stdout_log
         stdout_path.parent.mkdir(parents=True, exist_ok=True)
-        target = self._instance_target(instance_name)
-        process = subprocess.Popen(
+        while time.time() < deadline:
+            completed = run_command(
+                [
+                    "gcloud",
+                    "compute",
+                    "instances",
+                    "get-serial-port-output",
+                    instance_name,
+                    "--project",
+                    self.config.project,
+                    "--zone",
+                    zone,
+                    "--start",
+                    str(offset),
+                ],
+                check=False,
+            )
+            if completed.returncode == 0 and completed.stdout:
+                chunk = completed.stdout
+                offset += len(chunk.encode("utf-8"))
+                with stdout_path.open("a", encoding="utf-8") as handle:
+                    handle.write(chunk)
+                completion = self._consume_serial_chunk(chunk=chunk, run_paths=run_paths, monitor=monitor)
+                if completion is not None:
+                    return completion
+            status = self._instance_status(zone=zone, instance_name=instance_name)
+            if status in {"STOPPING", "TERMINATED", "SUSPENDED", "NOT_FOUND"}:
+                raise HarnessError(f"Instance {instance_name} entered {status} before emitting a completion marker.")
+            time.sleep(SERIAL_POLL_SECONDS)
+        raise HarnessError(f"Timed out waiting for completion marker from VM {instance_name} in {zone}.")
+
+    def _consume_serial_chunk(
+        self,
+        *,
+        chunk: str,
+        run_paths: RunPaths,
+        monitor: RunMonitor | None,
+    ) -> dict[str, str] | None:
+        completion: dict[str, str] | None = None
+        for raw_line in chunk.splitlines():
+            line = raw_line.rstrip("\n")
+            if not line:
+                continue
+            append_event(run_paths.events_jsonl, "provider.output", line)
+            if monitor is not None:
+                monitor.consume(line)
+            event = self._parse_provider_event(line)
+            if event is None:
+                continue
+            append_event(run_paths.events_jsonl, "provider.phase", "Provider phase update.", event=event)
+            if monitor is not None:
+                monitor.set_status(*self._monitor_status_from_event(event))
+            if event.get("phase") == "complete":
+                completion = event
+        return completion
+
+    def _monitor_status_from_event(self, event: dict[str, str]) -> tuple[str, str]:
+        phase = event.get("phase", "provider")
+        status = event.get("status", "unknown")
+        phase_titles = {
+            "boot": "Booting VM",
+            "cache": "Preparing cache",
+            "bundle": "Preparing bundle",
+            "container": "Preparing runtime",
+            "dataset": "Dataset bootstrap",
+            "training": "Training",
+            "complete": "Run complete",
+        }
+        title = phase_titles.get(phase, "Provider progress")
+        details = " ".join(
+            f"{key}={value}"
+            for key, value in event.items()
+            if key not in {"phase", "run_id"} and value != ""
+        )
+        return title, details or status
+
+    def _parse_provider_event(self, line: str) -> dict[str, str] | None:
+        marker = "PGOLF_EVENT "
+        marker_index = line.find(marker)
+        if marker_index < 0:
+            return None
+        payload = line[marker_index:]
+        event: dict[str, str] = {}
+        for token in payload.split()[1:]:
+            if "=" not in token:
+                continue
+            key, value = token.split("=", 1)
+            event[key] = value
+        return event or None
+
+    def _instance_status(self, *, zone: str, instance_name: str) -> str:
+        completed = run_command(
             [
                 "gcloud",
                 "compute",
-                "ssh",
-                target,
+                "instances",
+                "describe",
+                instance_name,
                 "--project",
                 self.config.project,
                 "--zone",
                 zone,
-                "--tunnel-through-iap",
-                "--command",
-                command,
+                "--format=get(status)",
             ],
-            cwd=self.repo_root,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
+            check=False,
         )
-        with stdout_path.open("w", encoding="utf-8") as handle:
-            assert process.stdout is not None
-            for line in process.stdout:
-                handle.write(line)
-                handle.flush()
-                append_event(stdout_path.parent / "events.jsonl", "provider.output", line.rstrip("\n"))
-                if monitor is not None:
-                    monitor.consume(line)
-            return_code = process.wait()
-        if return_code != 0:
-            raise HarnessError(f"Remote training command failed with exit code {return_code}.")
+        if completed.returncode != 0:
+            return "NOT_FOUND"
+        return completed.stdout.strip() or "UNKNOWN"
+
+    def _monitor_timeout_seconds(self, preset: GcpPreset) -> int:
+        return self.config.startup_timeout_seconds + _duration_to_seconds(preset.max_run_duration) + 600
+
+    def _remote_root(self, run_id: str) -> str:
+        return f"/var/lib/pgolf/{run_id}"
 
     def _collect_artifacts(
         self,
@@ -535,6 +815,7 @@ class GcpProvider(Provider):
         targets = [
             (f"{remote_root}/workspace/logs/{record.run_id}.txt", run_paths.train_log),
             (f"{remote_root}/gpu_telemetry.csv", run_paths.gpu_telemetry),
+            (f"{remote_root}/exit_status.json", run_paths.exit_status_json),
         ]
         for remote_path, local_path in targets:
             completed = self._scp(
@@ -547,6 +828,39 @@ class GcpProvider(Provider):
             )
             if completed.returncode != 0 and not best_effort:
                 raise HarnessError(completed.stderr.strip() or completed.stdout.strip())
+
+    def _read_exit_status(self, path: Path) -> dict[str, object]:
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def _failure_message(self, payload: dict[str, object]) -> str:
+        status = payload.get("status", "failed")
+        exit_code = payload.get("exit_code", "unknown")
+        return f"Remote run reported status={status!r} exit_code={exit_code!r}."
+
+    def _best_effort_container_repo_digest(self, *, zone: str, instance_name: str, run_paths: RunPaths) -> str | None:
+        try:
+            completed = self._ssh(
+                zone=zone,
+                instance_name=instance_name,
+                command=f"sudo docker image inspect {shlex.quote(self.config.container_image)} --format '{{{{index .RepoDigests 0}}}}'",
+            )
+        except Exception as exc:
+            append_event(run_paths.events_jsonl, "provider.metadata_failed", str(exc), field="container_repo_digest")
+            return None
+        value = completed.stdout.strip()
+        return value or None
+
+    def _best_effort_host_gpu_info(self, *, zone: str, instance_name: str, run_paths: RunPaths) -> list[str]:
+        try:
+            completed = self._ssh(
+                zone=zone,
+                instance_name=instance_name,
+                command="nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader",
+            )
+        except Exception as exc:
+            append_event(run_paths.events_jsonl, "provider.metadata_failed", str(exc), field="host_gpus")
+            return []
+        return [line.strip() for line in completed.stdout.splitlines() if line.strip()]
 
     def _delete_instance(self, *, zone: str, instance_name: str) -> None:
         run_command(
@@ -564,11 +878,6 @@ class GcpProvider(Provider):
             ],
             check=False,
         )
-
-    def _ssh_run(self, *, zone: str, instance_name: str, command: str) -> None:
-        completed = self._ssh(zone=zone, instance_name=instance_name, command=command, check=False)
-        if completed.returncode != 0:
-            raise HarnessError(completed.stderr.strip() or completed.stdout.strip())
 
     def _ssh(
         self,
@@ -665,3 +974,34 @@ def _tokenizer_path_for_variant(name: str, *, cache_mount: str) -> str:
         vocab_size = name[2:]
         return f"{cache_mount}/bootstrap/data/tokenizers/fineweb_{vocab_size}_bpe.model"
     raise HarnessError(f"Unsupported variant {name!r} for automatic tokenizer path resolution.")
+
+
+def _split_gcs_uri(uri: str) -> tuple[str, str]:
+    if not uri.startswith("gs://"):
+        raise HarnessError(f"Expected a gs:// URI, got {uri!r}.")
+    bucket, _, object_path = uri[5:].partition("/")
+    if not bucket or not object_path:
+        raise HarnessError(f"Expected a gs://bucket/object URI, got {uri!r}.")
+    return bucket, object_path
+
+
+def _duration_to_seconds(value: str) -> int:
+    text = value.strip().lower()
+    if not text:
+        raise HarnessError("Expected a non-empty duration string.")
+    if text.isdigit():
+        return int(text)
+    unit = text[-1]
+    amount_text = text[:-1]
+    if not amount_text.isdigit():
+        raise HarnessError(f"Unsupported duration {value!r}.")
+    amount = int(amount_text)
+    if unit == "s":
+        return amount
+    if unit == "m":
+        return amount * 60
+    if unit == "h":
+        return amount * 3600
+    if unit == "d":
+        return amount * 86400
+    raise HarnessError(f"Unsupported duration {value!r}.")
