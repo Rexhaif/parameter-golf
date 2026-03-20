@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "parameter-golf-research-harness"
+version = "0.1.0"
+description = "Research harness for iterating on Parameter Golf hypotheses"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  "rich>=14.0.0",
+  "typer>=0.16.0",
+]
+
+[project.scripts]
+pgolf = "pgolf_harness.cli:app"
+
+[dependency-groups]
+dev = [
+  "pytest>=8.4.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pgolf_harness"]

@@ -1,0 +1,28 @@
+[default]
+project = "buffed-by-ai"
+image_family = "ubuntu-accelerator-2204-amd64-with-nvidia-570"
+image_project = "ubuntu-os-accelerator-images"
+container_image = "runpod/parameter-golf"
+cache_disk_size_gb = 2000
+cache_disk_type = "pd-ssd"
+cache_mount_host = "/mnt/pgolf-cache"
+cache_mount_container = "/data"
+startup_timeout_seconds = 1200
+ssh_timeout_seconds = 1200
+ssh_user = "pgolf"
+
+[presets.h100x1-spot]
+machine_type = "a3-highgpu-1g"
+provisioning_model = "SPOT"
+nproc_per_node = 1
+shm_size = "16g"
+max_run_duration = "6h"
+zones = ["us-central1-c", "us-east4-c", "us-east4-b", "us-west4-a"]
+
+[presets.h100x8-spot]
+machine_type = "a3-highgpu-8g"
+provisioning_model = "SPOT"
+nproc_per_node = 8
+shm_size = "64g"
+max_run_duration = "6h"
+zones = ["us-central1-c", "us-east4-c", "us-west4-a"]
