@@ -1,0 +1,48 @@
+{
+  "assign_external_ip": true,
+  "boot_image_family": "common-cu128-ubuntu-2204-nvidia-570",
+  "boot_image_project": "deeplearning-platform-release",
+  "bundle_generation": "1773970323139324",
+  "bundle_size_bytes": 17253,
+  "bundle_uri": "gs://pgolf-staging-201229403891-20260320011013/pgolf/runs/smoke-baseline/20260320-013202-2f25/bundle.tar.gz",
+  "cache_mount_container": "/data",
+  "cache_mount_host": "/mnt/pgolf-cache",
+  "completion": {
+    "exit_code": "0",
+    "phase": "complete",
+    "run_id": "20260320-013202-2f25",
+    "status": "succeeded"
+  },
+  "completion_marker": "PGOLF_EVENT phase=complete run_id=20260320-013202-2f25",
+  "container_image": "runpod/parameter-golf",
+  "container_repo_digest": "runpod/parameter-golf@sha256:3b146ddb30027880d09f4510aad73d8404d5c4c91910a8003a79d511774784c1",
+  "disk_name": "pgolf-cache-sp1024-us-central1-c",
+  "exit_status": {
+    "exit_code": 0,
+    "finished_at": "2026-03-20T01:39:06Z",
+    "run_id": "20260320-013202-2f25",
+    "status": "succeeded"
+  },
+  "host_gpus": [
+    "NVIDIA H100 80GB HBM3, 570.211.01, 81559 MiB"
+  ],
+  "instance_name": "pgolf-smoke-baseline-20260320-013202-2f25",
+  "launch_style": "startup-script",
+  "machine_type": "a3-highgpu-1g",
+  "max_run_duration": "6h",
+  "metrics_snapshot": {
+    "final_val_bpb": 3.27560478,
+    "final_val_loss": 5.53072146,
+    "submission_size_bytes": 6727701
+  },
+  "nproc_per_node": 1,
+  "progress_source": "serial-port",
+  "project": "buffed-by-ai",
+  "provider": "gcp",
+  "provisioning_model": "SPOT",
+  "staging_bucket": "pgolf-staging-201229403891-20260320011013",
+  "staging_prefix": "pgolf/runs",
+  "train_shards": 1,
+  "variant": "sp1024",
+  "zone": "us-central1-c"
+}
